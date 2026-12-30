@@ -469,6 +469,24 @@ namespace UWUVCI.Cli
                 && lrActual.AsSpan(0x1C, 4).SequenceEqual(new byte[] { 0x23, 0x10, 0x40, 0x03 })
                 && lrActual.AsSpan(0x24, 6).SequenceEqual(new byte[] { 0x25, 0x40, 0x80, 0x22, 0x40, 0x05 })
                 && lrActual[0x2A] == 0xEE);
+
+            // LRPatch single-pass semantics: pattern 3's 6-byte replacement overwrites bytes +4..+5,
+            // so a pattern 1 starting at +4 must NOT be matched after offset 0 is rewritten.
+            byte[] lrOverlap = { 0x23, 0x7F, 0x1C, 0x02, 0x40, 0x05, 0x46, 0xA9 };
+            byte[] lrOverlapActual = DiscTools.PatchFirmware(lrOverlap, new DiscTools.NfsOptions { LRPatch = true });
+            Check("fw.img LRPatch single-pass matches upstream",
+                lrOverlapActual.SequenceEqual(new byte[] { 0x46, 0xB1, 0x23, 0x20, 0x40, 0x03, 0x46, 0xA9 }));
+
+            // Horizontal remap writing 0x07 next to 20 .. 4B 0B must not falsely trigger a fakesign error.
+            byte[] horizEdge = new byte[0xB0];
+            Array.Fill(horizEdge, (byte)0xEE);
+            new byte[] { 0x4A, 0x71, 0x42, 0x13, 0xD0, 0xD2, 0x9B, 0x00 }.CopyTo(horizEdge, 0x10);
+            horizEdge[0x10 + 0x64] = 0x20;
+            horizEdge[0x10 + 0x66] = 0x4B;
+            horizEdge[0x10 + 0x67] = 0x0B;
+            byte[] horizEdgeActual = DiscTools.PatchFirmware(horizEdge, new DiscTools.NfsOptions { Horizontal = true });
+            Check("fw.img Horizontal 0x07 does not fail fakesign",
+                horizEdgeActual.AsSpan(0x10 + 0x64, 4).SequenceEqual(new byte[] { 0x20, 0x07, 0x4B, 0x0B }));
         }
 
         private static void Pack(string work)

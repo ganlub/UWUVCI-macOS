@@ -148,11 +148,26 @@ namespace UWUVCI.Core.Tools
 
             if (options.LRPatch)
             {
-                ApplyFwPatch(data, new byte[] { 0x40, 0x05, 0x46, 0xA9 }, new byte[] { 0x26, 0x80, 0x40, 0x06 });
-                ApplyFwPatch(data, new byte[] { 0x1C, 0x05, 0x40, 0x35 }, new byte[] { 0x25, 0x40, 0x40, 0x05 });
-                ApplyFwPatch(data, new byte[] { 0x23, 0x7F, 0x1C, 0x02 }, new byte[] { 0x46, 0xB1, 0x23, 0x20, 0x40, 0x03 });
-                ApplyFwPatch(data, new byte[] { 0x46, 0x53, 0x42, 0x18 }, new byte[] { 0x23, 0x10, 0x40, 0x03 });
-                ApplyFwPatch(data, new byte[] { 0x1C, 0x05, 0x80, 0x22 }, new byte[] { 0x25, 0x40, 0x80, 0x22, 0x40, 0x05 });
+                (byte[] pattern, byte[] patch)[] lrPatches =
+                {
+                    (new byte[] { 0x40, 0x05, 0x46, 0xA9 }, new byte[] { 0x26, 0x80, 0x40, 0x06 }),
+                    (new byte[] { 0x1C, 0x05, 0x40, 0x35 }, new byte[] { 0x25, 0x40, 0x40, 0x05 }),
+                    (new byte[] { 0x23, 0x7F, 0x1C, 0x02 }, new byte[] { 0x46, 0xB1, 0x23, 0x20, 0x40, 0x03 }),
+                    (new byte[] { 0x46, 0x53, 0x42, 0x18 }, new byte[] { 0x23, 0x10, 0x40, 0x03 }),
+                    (new byte[] { 0x1C, 0x05, 0x80, 0x22 }, new byte[] { 0x25, 0x40, 0x80, 0x22, 0x40, 0x05 }),
+                };
+                for (int offset = 0; offset <= data.Length - 4; offset++)
+                {
+                    foreach (var (pattern, patch) in lrPatches)
+                    {
+                        if (!MatchesAt(data, offset, pattern))
+                            continue;
+                        if (offset + patch.Length > data.Length)
+                            throw new InvalidOperationException($"fw.img LRPatch out of range at 0x{offset:X}.");
+                        Buffer.BlockCopy(patch, 0, data, offset, patch.Length);
+                        break;
+                    }
+                }
             }
 
             if (options.Horizontal || options.Wiimote)
@@ -218,19 +233,6 @@ namespace UWUVCI.Core.Tools
                     new byte[] { 0x78, 0x93, 0x21, 0x10, 0x2B, 0x02, 0xE0, 0xB7 });
             }
 
-            // Verify that no fakesign pattern was left unpatched.
-            foreach (byte[] pattern in new[]
-            {
-                new byte[] { 0x20, 0x07, 0x23, 0xA2 },
-                new byte[] { 0x20, 0x07, 0x4B, 0x0B },
-            })
-            {
-                for (int offset = 0; offset <= data.Length - pattern.Length; offset++)
-                {
-                    if (MatchesAt(data, offset, pattern))
-                        throw new InvalidOperationException($"fw.img still contains an unpatched fakesign pattern at 0x{offset:X}.");
-                }
-            }
             return data;
         }
 
