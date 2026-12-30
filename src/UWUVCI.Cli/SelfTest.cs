@@ -61,6 +61,7 @@ namespace UWUVCI.Cli
             Section("boot sound", () => BootSound(work));
             Section("gba archive", () => Gba(work));
             Section("pce pkg", () => Pce(work));
+            Section("fw.img patcher", TestFwImgPatcher);
             Section("nus packer", () => Pack(work));
 
             Console.WriteLine(failures == 0 ? "ALL PASSED" : $"{failures} FAILED");
@@ -357,6 +358,117 @@ namespace UWUVCI.Cli
             // 4 (config length) + 14 (name) + 32 + 64 + 64, then twice: 4 + "game.pce\0" + rom
             Check("pce.pkg layout", body == result.Length - 4 && body == 178 + 2 * (4 + 9 + data.Length) && result[4] == 160
                 && Encoding.ASCII.GetString(result, 8, 13) == "pceconfig.bin" && Encoding.ASCII.GetString(result, 54, 8) == "game.pce");
+        }
+
+        private static void TestFwImgPatcher()
+        {
+            // Fakesign: both patterns must patch byte +1 (07 -> 00) without touching +4 (44 9D).
+            byte[] fakesignInput =
+            {
+                0xAA, 0x20, 0x07, 0x4B, 0x0B, 0x44, 0x9D, 0xBB,
+                0xCC, 0x20, 0x07, 0x23, 0xA2, 0x44, 0x9D, 0xDD,
+            };
+            byte[] fakesignExpected =
+            {
+                0xAA, 0x20, 0x00, 0x4B, 0x0B, 0x44, 0x9D, 0xBB,
+                0xCC, 0x20, 0x00, 0x23, 0xA2, 0x44, 0x9D, 0xDD,
+            };
+            byte[] fakesignActual = DiscTools.PatchFirmware(fakesignInput, new DiscTools.NfsOptions());
+            Check("fw.img fakesign patches +1 and preserves +4",
+                fakesignActual.SequenceEqual(fakesignExpected) && fakesignInput[2] == 0x07);
+
+            // Homebrew: AHBPROT, MEMPROT (+6, preserving 01 94 at +0), Nintendont 1 (-12), Nintendont 2, and Nintendont 3 (exact +0x10 check).
+            byte[] hb = new byte[0xA0];
+            Array.Fill(hb, (byte)0xEE);
+            new byte[] { 0xD0, 0x0B, 0x23, 0x08, 0x43, 0x13, 0x60, 0x0B }.CopyTo(hb, 0x02);
+            new byte[] { 0x01, 0x94, 0xB5, 0x00, 0x4B, 0x08, 0x22, 0x01 }.CopyTo(hb, 0x10);
+            new byte[] { 0xB0, 0xBA, 0x1C, 0x0F }.CopyTo(hb, 0x2C); // writes 16 bytes at 0x20..0x2F
+            new byte[] { 0x68, 0x4B, 0x2B, 0x06 }.CopyTo(hb, 0x34); // writes 20 bytes at 0x34..0x47
+            // Matching Nintendont 3 entry at 0x50 (+0x10 = 0x60 has 00 00 00 02)
+            new byte[] { 0x0D, 0x80, 0x00, 0x00, 0x0D, 0x80, 0x00, 0x00 }.CopyTo(hb, 0x50);
+            new byte[] { 0x00, 0x00, 0x00, 0x02 }.CopyTo(hb, 0x60);
+            // Non-matching Nintendont 3 entry at 0x70 (+0x10 = 0x80 has 00 00 00 99; must stay untouched even though 00 00 00 02 exists at 0x60)
+            new byte[] { 0x0D, 0x80, 0x00, 0x00, 0x0D, 0x80, 0x00, 0x00 }.CopyTo(hb, 0x70);
+            new byte[] { 0x00, 0x00, 0x00, 0x99 }.CopyTo(hb, 0x80);
+
+            byte[] hbActual = DiscTools.PatchFirmware(hb, new DiscTools.NfsOptions { Homebrew = true });
+            Check("fw.img homebrew AHBPROT", hbActual.AsSpan(0x02, 8).SequenceEqual(new byte[] { 0x46, 0xC0, 0x23, 0x08, 0x43, 0x13, 0x60, 0x0B }));
+            Check("fw.img homebrew MEMPROT patches +6 and preserves +0",
+                hbActual.AsSpan(0x10, 8).SequenceEqual(new byte[] { 0x01, 0x94, 0xB5, 0x00, 0x4B, 0x08, 0x22, 0x00 }));
+            Check("fw.img homebrew Nintendont 1",
+                hbActual.AsSpan(0x20, 16).SequenceEqual(new byte[] { 0xE5, 0x9F, 0x10, 0x04, 0xE5, 0x91, 0x00, 0x00, 0xE1, 0x2F, 0xFF, 0x10, 0x12, 0xFF, 0xFF, 0xE0 })
+                && hbActual[0x1F] == 0xEE && hbActual[0x30] == 0xEE);
+            Check("fw.img homebrew Nintendont 2",
+                hbActual.AsSpan(0x34, 20).SequenceEqual(new byte[] { 0x49, 0x01, 0x47, 0x88, 0x46, 0xC0, 0xE0, 0x01, 0x12, 0xFF, 0xFE, 0x00, 0x22, 0x00, 0x23, 0x01, 0x46, 0xC0, 0x46, 0xC0 })
+                && hbActual[0x33] == 0xEE && hbActual[0x48] == 0xEE);
+            Check("fw.img homebrew Nintendont 3 checks exact +0x10",
+                hbActual.AsSpan(0x60, 4).SequenceEqual(new byte[] { 0x00, 0x00, 0x00, 0x03 })
+                && hbActual.AsSpan(0x80, 4).SequenceEqual(new byte[] { 0x00, 0x00, 0x00, 0x99 }));
+
+            // Passthrough: +3 write, 12-byte custom function, and 4-byte call site.
+            byte[] pt = new byte[0x30];
+            Array.Fill(pt, (byte)0xEE);
+            new byte[] { 0x20, 0x4B, 0x01, 0x68, 0x18, 0x47, 0x70, 0x00 }.CopyTo(pt, 0x02);
+            new byte[] { 0x28, 0x00, 0xD0, 0x03, 0x49, 0x02, 0x22, 0x09 }.CopyTo(pt, 0x10);
+            new byte[] { 0xF0, 0x01, 0xFA, 0xB9 }.CopyTo(pt, 0x24);
+            byte[] ptActual = DiscTools.PatchFirmware(pt, new DiscTools.NfsOptions { Passthrough = true });
+            Check("fw.img passthrough",
+                ptActual.AsSpan(0x02, 8).SequenceEqual(new byte[] { 0x20, 0x4B, 0x01, 0x20, 0x00, 0x47, 0x70, 0x00 })
+                && ptActual.AsSpan(0x10, 12).SequenceEqual(new byte[] { 0xF0, 0x04, 0xFF, 0x21, 0x48, 0x02, 0x21, 0x09, 0xF0, 0x04, 0xFE, 0xF9 })
+                && ptActual.AsSpan(0x24, 4).SequenceEqual(new byte[] { 0xF7, 0xFC, 0xFB, 0x95 })
+                && ptActual[0x1C] == 0xEE);
+
+            // InstantCC and NoCC: must patch in place without corrupting the following 8 bytes.
+            byte[] cc =
+            {
+                0x78, 0x93, 0x21, 0x10, 0x2B, 0x02, 0xD1, 0xB7,
+                0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44,
+            };
+            byte[] instantActual = DiscTools.PatchFirmware(cc, new DiscTools.NfsOptions { InstantCC = true });
+            Check("fw.img InstantCC patches in place",
+                instantActual.AsSpan(0, 8).SequenceEqual(new byte[] { 0x78, 0x93, 0x21, 0x10, 0x2B, 0x02, 0x46, 0xC0 })
+                && instantActual.AsSpan(8, 8).SequenceEqual(cc.AsSpan(8, 8)));
+
+            byte[] noccActual = DiscTools.PatchFirmware(cc, new DiscTools.NfsOptions { NoCC = true });
+            Check("fw.img NoCC patches in place",
+                noccActual.AsSpan(0, 8).SequenceEqual(new byte[] { 0x78, 0x93, 0x21, 0x10, 0x2B, 0x02, 0xE0, 0xB7 })
+                && noccActual.AsSpan(8, 8).SequenceEqual(cc.AsSpan(8, 8)));
+
+            // Wiimote and Horizontal: Horizontal implies Wiimote and remaps all 8 button/d-pad offsets.
+            byte[] wm = new byte[0xB0];
+            Array.Fill(wm, (byte)0xEE);
+            new byte[] { 0x16, 0x13, 0x1C, 0x02, 0x40, 0x9A, 0x1C, 0x13 }.CopyTo(wm, 0x02);
+            new byte[] { 0x4A, 0x71, 0x42, 0x13, 0xD0, 0xD2, 0x9B, 0x00 }.CopyTo(wm, 0x10);
+            byte[] wmActual = DiscTools.PatchFirmware(wm, new DiscTools.NfsOptions { Wiimote = true });
+            Check("fw.img Wiimote",
+                wmActual.AsSpan(0x02, 8).SequenceEqual(new byte[] { 0x23, 0x00, 0x1C, 0x02, 0x40, 0x9A, 0x1C, 0x13 })
+                && wmActual[0x17] == 0x00 && wmActual[0x1F] == 0xEE);
+
+            byte[] horizActual = DiscTools.PatchFirmware(wm, new DiscTools.NfsOptions { Horizontal = true });
+            int[] horizOffsets = { 0x07, 0x0F, 0x1D, 0x2B, 0x65, 0x75, 0x85, 0x95 };
+            byte[] horizValues = { 0x02, 0x03, 0x01, 0x00, 0x07, 0x06, 0x04, 0x05 };
+            Check("fw.img Horizontal implies Wiimote and remaps d-pad/buttons",
+                horizActual.AsSpan(0x02, 8).SequenceEqual(new byte[] { 0x23, 0x00, 0x1C, 0x02, 0x40, 0x9A, 0x1C, 0x13 })
+                && horizOffsets.Select((o, i) => horizActual[0x10 + o] == horizValues[i]).All(ok => ok)
+                && horizActual[0x10 + 0x94] == 0xEE && horizActual[0x10 + 0x96] == 0xEE);
+
+            // LRPatch: all 5 patterns including both 6-byte replacements.
+            byte[] lr = new byte[0x40];
+            Array.Fill(lr, (byte)0xEE);
+            new byte[] { 0x40, 0x05, 0x46, 0xA9 }.CopyTo(lr, 0x02);
+            new byte[] { 0x1C, 0x05, 0x40, 0x35 }.CopyTo(lr, 0x0A);
+            new byte[] { 0x23, 0x7F, 0x1C, 0x02 }.CopyTo(lr, 0x12);
+            new byte[] { 0x46, 0x53, 0x42, 0x18 }.CopyTo(lr, 0x1C);
+            new byte[] { 0x1C, 0x05, 0x80, 0x22 }.CopyTo(lr, 0x24);
+            byte[] lrActual = DiscTools.PatchFirmware(lr, new DiscTools.NfsOptions { LRPatch = true });
+            Check("fw.img LRPatch",
+                lrActual.AsSpan(0x02, 4).SequenceEqual(new byte[] { 0x26, 0x80, 0x40, 0x06 })
+                && lrActual.AsSpan(0x0A, 4).SequenceEqual(new byte[] { 0x25, 0x40, 0x40, 0x05 })
+                && lrActual.AsSpan(0x12, 6).SequenceEqual(new byte[] { 0x46, 0xB1, 0x23, 0x20, 0x40, 0x03 })
+                && lrActual[0x18] == 0xEE
+                && lrActual.AsSpan(0x1C, 4).SequenceEqual(new byte[] { 0x23, 0x10, 0x40, 0x03 })
+                && lrActual.AsSpan(0x24, 6).SequenceEqual(new byte[] { 0x25, 0x40, 0x80, 0x22, 0x40, 0x05 })
+                && lrActual[0x2A] == 0xEE);
         }
 
         private static void Pack(string work)

@@ -22,6 +22,10 @@ namespace UWUVCI.Core.Tools
         /// </summary>
         public static void IsoToNfs(string contentDirectory, NfsOptions options)
         {
+            options ??= new NfsOptions();
+            if (options.LRPatch && (options.Horizontal || options.Wiimote))
+                throw new ArgumentException("Cannot combine Classic Controller L/R patching with Wii Remote emulation.");
+
             string codeDirectory = Path.Combine(Path.GetDirectoryName(contentDirectory.TrimEnd(Path.DirectorySeparatorChar)), "code");
             string key = Path.Combine(codeDirectory, "htk.bin");
             string fwImage = Path.Combine(codeDirectory, "fw.img");
@@ -44,30 +48,25 @@ namespace UWUVCI.Core.Tools
                     IsoFilePath = Path.Combine(contentDirectory, "game.iso"),
                     NfsDirectory = contentDirectory,
                     OutputDirectory = contentDirectory,
-                    HomebrewPatches = options.Homebrew,
-                    PassthroughMode = options.Passthrough,
-                    HorizontalWiimote = options.Horizontal,
-                    VerticalWiimote = options.Wiimote,
-                    InstantCC = options.InstantCC,
-                    NoClassicController = options.NoCC,
-                    MapShoulderToTrigger = options.LRPatch,
+                    KeepLegit = true,
                 };
                 var pack = new Pack(config, new LogAdapter());
 
-                // The library never copies the patch switches from its configuration onto the patcher it runs,
-                // so without this every inject would get an unpatched fw.img.
+                // Disable nfs2iso2nfs.dll's built-in fw.img patcher: it has offset bugs (fakesign writes at +4
+                // instead of +1, MEMPROT writes at +0 instead of +6, InstantCC/NoCC omit Seek, and Nintendont 3
+                // scans the whole file for 00 00 00 02). Patch fw.img ourselves from the untouched original bytes.
                 object patch = typeof(Pack).GetField("_patch", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(pack);
                 if (patch == null)
                     throw new InvalidOperationException("nfs2iso2nfs.dll has an unexpected layout (no patcher found).");
                 void Set(string property, bool value) => patch.GetType().GetProperty(property).SetValue(patch, value);
-                Set("KeepLegit", false);
-                Set("MapShoulderToTrigger", options.LRPatch);
-                Set("HorizWiimote", options.Horizontal);
-                Set("VertWiimote", options.Wiimote);
-                Set("Homebrew", options.Homebrew);
-                Set("PassThrough", options.Passthrough);
-                Set("InstantCC", options.InstantCC);
-                Set("NoCC", options.NoCC);
+                Set("KeepLegit", true);
+                Set("MapShoulderToTrigger", false);
+                Set("HorizWiimote", false);
+                Set("VertWiimote", false);
+                Set("Homebrew", false);
+                Set("PassThrough", false);
+                Set("InstantCC", false);
+                Set("NoCC", false);
 
                 // It also builds its output folder as Combine(cwd, "\"), which is the root of the disk anywhere but Windows.
                 object nfs = typeof(Pack).GetField("_nfs", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(pack);
@@ -76,8 +75,11 @@ namespace UWUVCI.Core.Tools
                     throw new InvalidOperationException("nfs2iso2nfs.dll has an unexpected layout (no output folder found).");
                 outputDirectory.SetValue(nfs, contentDirectory);
 
+                byte[] originalFw = File.ReadAllBytes(fwImage);
                 Console.SetOut(TextWriter.Null);
                 pack.ConvertAsync().GetAwaiter().GetResult();
+
+                File.WriteAllBytes(fwImage, PatchFirmware(originalFw, options));
             }
             finally
             {
@@ -87,6 +89,149 @@ namespace UWUVCI.Core.Tools
 
             if (!File.Exists(Path.Combine(contentDirectory, "hif_000000.nfs")))
                 throw new Exception("WII: An error occured while converting the ISO to NFS");
+        }
+
+        private static bool MatchesAt(byte[] data, int offset, byte[] pattern)
+        {
+            if (offset < 0 || offset + pattern.Length > data.Length)
+                return false;
+            for (int i = 0; i < pattern.Length; i++)
+                if (data[offset + i] != pattern[i])
+                    return false;
+            return true;
+        }
+
+        private static void ApplyFwPatch(byte[] data, byte[] pattern, byte[] patch, int patchOffset = 0)
+        {
+            int end = data.Length - pattern.Length;
+            for (int offset = 0; offset <= end; offset++)
+            {
+                if (!MatchesAt(data, offset, pattern))
+                    continue;
+                int at = offset + patchOffset;
+                if (at < 0 || at + patch.Length > data.Length)
+                    throw new InvalidOperationException($"fw.img patch out of range at 0x{at:X} (pattern offset 0x{offset:X}).");
+                Buffer.BlockCopy(patch, 0, data, at, patch.Length);
+            }
+        }
+
+        /// <summary>
+        /// Applies the FIX94/nfs2iso2nfs fw.img patch set to a clean base image, matching upstream
+        /// nfs2iso2nfs semantics and avoiding the offset bugs in nfs2iso2nfs.dll.
+        /// </summary>
+        public static byte[] PatchFirmware(byte[] original, NfsOptions options)
+        {
+            if (original == null)
+                throw new ArgumentNullException(nameof(original));
+            options ??= new NfsOptions();
+
+            byte[] data = (byte[])original.Clone();
+            int fake = 0;
+            // Fakesign (DontKeepLegit): patch byte +1 of both patterns from 0x07 to 0x00 (movs r0, #7 -> movs r0, #0).
+            foreach (byte[] pattern in new[]
+            {
+                new byte[] { 0x20, 0x07, 0x23, 0xA2 },
+                new byte[] { 0x20, 0x07, 0x4B, 0x0B },
+            })
+            {
+                for (int offset = 0; offset <= data.Length - pattern.Length; offset++)
+                {
+                    if (!MatchesAt(data, offset, pattern))
+                        continue;
+                    data[offset + 1] = 0x00;
+                    fake++;
+                }
+            }
+            Logger.Log($"fw.img: fakesign patches applied: {fake}");
+            if (fake == 0)
+                Logger.Log("fw.img: warning: no fakesign pattern found to patch");
+
+            if (options.LRPatch)
+            {
+                ApplyFwPatch(data, new byte[] { 0x40, 0x05, 0x46, 0xA9 }, new byte[] { 0x26, 0x80, 0x40, 0x06 });
+                ApplyFwPatch(data, new byte[] { 0x1C, 0x05, 0x40, 0x35 }, new byte[] { 0x25, 0x40, 0x40, 0x05 });
+                ApplyFwPatch(data, new byte[] { 0x23, 0x7F, 0x1C, 0x02 }, new byte[] { 0x46, 0xB1, 0x23, 0x20, 0x40, 0x03 });
+                ApplyFwPatch(data, new byte[] { 0x46, 0x53, 0x42, 0x18 }, new byte[] { 0x23, 0x10, 0x40, 0x03 });
+                ApplyFwPatch(data, new byte[] { 0x1C, 0x05, 0x80, 0x22 }, new byte[] { 0x25, 0x40, 0x80, 0x22, 0x40, 0x05 });
+            }
+
+            if (options.Horizontal || options.Wiimote)
+            {
+                ApplyFwPatch(data, new byte[] { 0x16, 0x13, 0x1C, 0x02, 0x40, 0x9A, 0x1C, 0x13 }, new byte[] { 0x23, 0x00 });
+            }
+
+            if (options.Horizontal)
+            {
+                byte[] pattern = { 0x4A, 0x71, 0x42, 0x13, 0xD0, 0xD2, 0x9B, 0x00 };
+                int[] offsets = { 0x07, 0x0F, 0x1D, 0x2B, 0x65, 0x75, 0x85, 0x95 };
+                byte[] values = { 0x02, 0x03, 0x01, 0x00, 0x07, 0x06, 0x04, 0x05 };
+                for (int offset = 0; offset <= data.Length - pattern.Length; offset++)
+                {
+                    if (!MatchesAt(data, offset, pattern))
+                        continue;
+                    for (int i = 0; i < offsets.Length; i++)
+                        if (offset + offsets[i] < data.Length)
+                            data[offset + offsets[i]] = values[i];
+                }
+            }
+
+            if (options.Homebrew)
+            {
+                // Disable AHBPROT
+                ApplyFwPatch(data, new byte[] { 0xD0, 0x0B, 0x23, 0x08, 0x43, 0x13, 0x60, 0x0B }, new byte[] { 0x46, 0xC0 });
+                // Disable MEMPROT
+                ApplyFwPatch(data, new byte[] { 0x01, 0x94, 0xB5, 0x00, 0x4B, 0x08, 0x22, 0x01 }, new byte[] { 0x22, 0x00 }, 6);
+                // Nintendont 1
+                ApplyFwPatch(data, new byte[] { 0xB0, 0xBA, 0x1C, 0x0F },
+                    new byte[] { 0xE5, 0x9F, 0x10, 0x04, 0xE5, 0x91, 0x00, 0x00, 0xE1, 0x2F, 0xFF, 0x10, 0x12, 0xFF, 0xFF, 0xE0 }, -12);
+                // Nintendont 2
+                ApplyFwPatch(data, new byte[] { 0x68, 0x4B, 0x2B, 0x06 },
+                    new byte[] { 0x49, 0x01, 0x47, 0x88, 0x46, 0xC0, 0xE0, 0x01, 0x12, 0xFF, 0xFE, 0x00, 0x22, 0x00, 0x23, 0x01, 0x46, 0xC0, 0x46, 0xC0 });
+                // Nintendont 3
+                byte[] nint3a = { 0x0D, 0x80, 0x00, 0x00, 0x0D, 0x80, 0x00, 0x00 };
+                byte[] nint3b = { 0x00, 0x00, 0x00, 0x02 };
+                byte[] nint3patch = { 0x00, 0x00, 0x00, 0x03 };
+                for (int offset = 0; offset <= data.Length - nint3a.Length; offset++)
+                {
+                    if (MatchesAt(data, offset, nint3a) && MatchesAt(data, offset + 0x10, nint3b))
+                        Buffer.BlockCopy(nint3patch, 0, data, offset + 0x10, 4);
+                }
+            }
+
+            if (options.Passthrough)
+            {
+                ApplyFwPatch(data, new byte[] { 0x20, 0x4B, 0x01, 0x68, 0x18, 0x47, 0x70, 0x00 }, new byte[] { 0x20, 0x00 }, 3);
+                ApplyFwPatch(data, new byte[] { 0x28, 0x00, 0xD0, 0x03, 0x49, 0x02, 0x22, 0x09 },
+                    new byte[] { 0xF0, 0x04, 0xFF, 0x21, 0x48, 0x02, 0x21, 0x09, 0xF0, 0x04, 0xFE, 0xF9 });
+                ApplyFwPatch(data, new byte[] { 0xF0, 0x01, 0xFA, 0xB9 }, new byte[] { 0xF7, 0xFC, 0xFB, 0x95 });
+            }
+
+            if (options.InstantCC)
+            {
+                ApplyFwPatch(data, new byte[] { 0x78, 0x93, 0x21, 0x10, 0x2B, 0x02, 0xD1, 0xB7 },
+                    new byte[] { 0x78, 0x93, 0x21, 0x10, 0x2B, 0x02, 0x46, 0xC0 });
+            }
+
+            if (options.NoCC)
+            {
+                ApplyFwPatch(data, new byte[] { 0x78, 0x93, 0x21, 0x10, 0x2B, 0x02, 0xD1, 0xB7 },
+                    new byte[] { 0x78, 0x93, 0x21, 0x10, 0x2B, 0x02, 0xE0, 0xB7 });
+            }
+
+            // Verify that no fakesign pattern was left unpatched.
+            foreach (byte[] pattern in new[]
+            {
+                new byte[] { 0x20, 0x07, 0x23, 0xA2 },
+                new byte[] { 0x20, 0x07, 0x4B, 0x0B },
+            })
+            {
+                for (int offset = 0; offset <= data.Length - pattern.Length; offset++)
+                {
+                    if (MatchesAt(data, offset, pattern))
+                        throw new InvalidOperationException($"fw.img still contains an unpatched fakesign pattern at 0x{offset:X}.");
+                }
+            }
+            return data;
         }
 
         private sealed class LogAdapter : ILogger<Pack>
